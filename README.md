@@ -216,6 +216,17 @@ Existing `config.json` files are preserved.
 Interactive selection requires a terminal. Use `-All` or `-Modules` when input
 or output is redirected. These two options cannot be combined.
 
+## Tests
+
+Run the installer tests from the repository root with GNU Make:
+
+```powershell
+make test
+```
+
+This runs `tests\` with Pester 3.4.0 in Windows PowerShell. Pester 5 and later
+are not compatible with the legacy test syntax.
+
 ### Per-module configuration
 
 - **java**: register the installed JDKs with `Set-JdkPath` (e.g.
