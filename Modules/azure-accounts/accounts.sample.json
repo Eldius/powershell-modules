@@ -1,0 +1,13 @@
+{
+    "defaultSubscription": "MY-DEFAULT-SUBSCRIPTION",
+    "subscriptions": [
+        {
+            "name": "MY-DEFAULT-SUBSCRIPTION",
+            "alias": "mydefault"
+        },
+        {
+            "name": "MY-SECONDARY-SUBSCRIPTION",
+            "alias": "mysecondary"
+        }
+    ]
+}

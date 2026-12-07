@@ -20,6 +20,9 @@ Import the module you need from `Modules\`. The Java module exports:
 
 The Service Bus module exports `publishEvt`, which publishes a file as one Azure Service Bus queue message.
 
+The Azure accounts module exports `setActiveAccount`, `Add-SubscriptionAlias`, and
+`Set-DefaultAccount` for managing the active and default Azure subscriptions.
+
 The FancyGit-Pwsh module exports:
 
 - `Get-FancyGitStatus`: Returns the Git status object for a path (branch, ahead/behind and change counts).
@@ -100,6 +103,25 @@ With this configuration, `runMvn clean verify` passes
 `clean verify -Pdev,integration` to Maven. An empty or missing profiles setting
 adds no arguments. Changes made with `Set-MavenProfiles` take effect immediately.
 After editing the JSON file manually, reimport the module with `-Force`.
+
+## Azure accounts
+
+Import the module and manage aliases and the default subscription in
+`Modules/azure-accounts/accounts.json`:
+
+```powershell
+Import-Module .\Modules\azure-accounts\azure-accounts.psm1 -Force
+
+Add-SubscriptionAlias -SubscriptionName 'MY-DEFAULT-SUBSCRIPTION' -Alias 'work'
+Set-DefaultAccount -SubscriptionName 'work'
+setActiveAccount                    # Uses defaultSubscription.
+setActiveAccount -subscriptionName 'work'
+```
+
+`Add-SubscriptionAlias` allows multiple aliases for one subscription; each alias
+must be unique. `Set-DefaultAccount` accepts a configured alias or a subscription
+name/ID and stores the resolved name. Use `-WhatIf` to preview config changes.
+`setActiveAccount` resolves configured aliases and calls `az account set`.
 
 ## Publish a file to Service Bus
 

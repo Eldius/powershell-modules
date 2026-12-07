@@ -20,6 +20,9 @@ Importe o módulo necessário a partir de `Modules\`. O módulo Java exporta:
 
 O módulo Service Bus exporta `publishEvt`, que publica um arquivo como uma única mensagem em uma fila do Azure Service Bus.
 
+O módulo Azure accounts exporta `setActiveAccount`, `Add-SubscriptionAlias` e
+`Set-DefaultAccount` para gerenciar as assinaturas Azure ativa e padrão.
+
 O módulo FancyGit-Pwsh exporta:
 
 - `Get-FancyGitStatus`: Retorna o objeto de status do Git de um caminho (ramo, ahead/behind e contagens de alterações).
@@ -102,6 +105,26 @@ Com essa configuração, `runMvn clean verify` passa
 ausente não adiciona argumentos. Alteracoes feitas com `Set-MavenProfiles`
 entram em vigor imediatamente. Apos editar o JSON manualmente, importe
 novamente o modulo com `-Force`.
+
+## Contas Azure
+
+Importe o módulo e gerencie aliases e a assinatura padrão em
+`Modules/azure-accounts/accounts.json`:
+
+```powershell
+Import-Module .\Modules\azure-accounts\azure-accounts.psm1 -Force
+
+Add-SubscriptionAlias -SubscriptionName 'MY-DEFAULT-SUBSCRIPTION' -Alias 'work'
+Set-DefaultAccount -SubscriptionName 'work'
+setActiveAccount                    # Usa defaultSubscription.
+setActiveAccount -subscriptionName 'work'
+```
+
+`Add-SubscriptionAlias` permite vários aliases para a mesma assinatura; cada alias
+deve ser único. `Set-DefaultAccount` aceita um alias configurado ou o nome/ID da
+assinatura e salva o nome resolvido. Use `-WhatIf` para simular alterações na
+configuração. `setActiveAccount` resolve aliases configurados e executa
+`az account set`.
 
 ## Publicar um arquivo no Service Bus
 
