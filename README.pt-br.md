@@ -199,6 +199,17 @@ fancygit enable aliases       # Instala os aliases do Git (gs, ga, gcm, ...)
 fancygit help
 ```
 
+As alterações de tema e opções são salvas em `config.json` ao lado do módulo e
+restauradas a cada importação, mantendo suas preferências em novas sessões. O
+instalador preserva esse arquivo entre reinstalações. Após editar o JSON
+manualmente, reimporte o módulo com `-Force`. `Set-FancyGitTheme` e
+`Set-FancyGitOption` aceitam `-WhatIf` para simular uma alteração sem salvá-la.
+
+A ativação dos aliases também é salva: depois que `Enable-FancyGitAliases` é
+executado, os aliases são reinstalados a cada importação (as colisões com
+aliases internos avisam a cada importação até que você os remova).
+`Disable-FancyGitAliases` remove os aliases e limpa a preferência salva.
+
 Temas novos são arquivos `.psd1` na pasta `themes` do módulo e devem ser salvos
 como UTF-8 com BOM. Os aliases `gcm`, `gps`, `gl` e `gu` colidem com aliases
 internos do PowerShell (ReadOnly, AllScope) e são ignorados com aviso; para
@@ -252,7 +263,8 @@ ou a saida estiver redirecionada. Essas duas opcoes nao podem ser combinadas.
   reinstalações.
 - **FancyGit-Pwsh**: nenhuma configuração inicial — o prompt é ativado ao
   importar o módulo. Personalize com `fancygit theme <nome>` e
-  `fancygit enable aliases`.
+  `fancygit enable aliases`. As alterações de tema e opções são gravadas no
+  `config.json` ao lado do módulo instalado e preservadas entre reinstalações.
 - **azure-event-hub**: defina a variável de ambiente
   `SERVICEBUS_CONNECTION_STRING` (ou informe a string de conexão em cada
   chamada de `publishEvt`).

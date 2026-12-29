@@ -2,7 +2,8 @@
 # License: GPL-2.0 (see LICENSE in this directory).
 # Importing this module enables the FancyGit prompt (without -Force, so an
 # active Oh My Posh or Starship is only warned about). Disable-FancyGitPrompt
-# restores the previous prompt.
+# restores the previous prompt. Settings, including AliasesEnabled, are read
+# from config.json next to this module.
 
 $script:FancyGitThemes         = @{}
 $script:FancyGitStatusCache    = @{
@@ -13,18 +14,78 @@ $script:FancyGitStatusCache    = @{
 $script:FancyGitPreviousPrompt = $null
 $script:FancyGitAliasBackup    = @{}
 $script:FancyGitEnabledAliases = @()
+$script:FancyGitGitPath        = $null
+$script:FancyGitIsAdmin        = $null
+$script:FancyGitHome           = $null
+$script:FancyGitConfigPath     = [System.IO.Path]::Combine($PSScriptRoot, 'config.json')
+$script:FancyGitSettingNames   = @(
+    'Theme'
+    'ShowUserHost'
+    'ShowAdmin'
+    'ShowExitCode'
+    'PathStyle'
+    'UseColor'
+    'ShowGitStatus'
+    'StatusCacheMilliseconds'
+    'AliasesEnabled'
+)
 
-if (-not $global:FancyGitSettings) {
-    $global:FancyGitSettings = [pscustomobject]@{
-        Theme                   = 'classic'
-        ShowUserHost            = $true
-        ShowAdmin               = $true
-        ShowExitCode            = $true
-        PathStyle               = 'Short'
-        UseColor                = $false
-        ShowGitStatus           = $true
-        StatusCacheMilliseconds = 0
+function Read-FancyGitConfig {
+    if (-not [System.IO.File]::Exists($script:FancyGitConfigPath)) {
+        return @{}
     }
+
+    try {
+        $raw = [System.IO.File]::ReadAllText($script:FancyGitConfigPath)
+        if ([string]::IsNullOrWhiteSpace($raw)) {
+            return @{}
+        }
+        # Avoid loading the JSON cmdlet for the fresh-install/empty config.
+        if ($raw.Trim() -eq '{}') {
+            return @{}
+        }
+        $data = $raw | ConvertFrom-Json
+        if ($null -eq $data) {
+            return @{}
+        }
+    }
+    catch {
+        Write-Warning "Failed to read FancyGit config '$($script:FancyGitConfigPath)': $($_.Exception.Message)"
+        return @{}
+    }
+
+    $config = @{}
+    foreach ($property in $data.PSObject.Properties) {
+        $config[$property.Name] = $property.Value
+    }
+    return $config
+}
+
+function Save-FancyGitConfig {
+    $existing = Read-FancyGitConfig
+    $config = [ordered]@{}
+    foreach ($name in $script:FancyGitSettingNames) {
+        $config[$name] = $global:FancyGitSettings.$name
+    }
+    foreach ($key in $existing.Keys) {
+        if (-not $config.Contains($key)) {
+            $config[$key] = $existing[$key]
+        }
+    }
+
+    $config | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $script:FancyGitConfigPath -Encoding UTF8 -ErrorAction Stop
+}
+
+$global:FancyGitSettings = [pscustomobject]@{
+    Theme                   = 'classic'
+    ShowUserHost            = $true
+    ShowAdmin               = $true
+    ShowExitCode            = $true
+    PathStyle               = 'Short'
+    UseColor                = $false
+    ShowGitStatus           = $true
+    StatusCacheMilliseconds = 0
+    AliasesEnabled          = $false
 }
 
 # ------------------------------------------------------------
@@ -40,24 +101,175 @@ $asciiFallback = @{
     Ahead      = '^'
     Behind     = 'v'
 }
-$script:FancyGitThemes['ascii'] = $asciiFallback
 
-$themeRoot = Join-Path $PSScriptRoot 'themes'
-if (Test-Path -LiteralPath $themeRoot) {
-    Get-ChildItem -LiteralPath $themeRoot -Filter '*.psd1' | ForEach-Object {
+function ConvertTo-FancyGitThemeTable {
+    param([hashtable]$Data)
+
+    # Merge the theme over the ascii defaults now so the prompt path only does
+    # a single hashtable lookup per key. Falsy values fall back, matching the
+    # original Get-FancyGitThemeValue behavior.
+    $effective = @{}
+    foreach ($key in $asciiFallback.Keys) {
+        $effective[$key] = [string]$asciiFallback[$key]
+    }
+    if ($Data) {
+        foreach ($key in $Data.Keys) {
+            if ($Data[$key]) {
+                $effective[$key] = [string]$Data[$key]
+            }
+        }
+    }
+    return $effective
+}
+
+function ConvertFrom-FancyGitDataValue {
+    param($Ast)
+
+    # Theme files are simple .psd1 data. Reading their AST constants directly
+    # avoids Import-PowerShellDataFile, which loads the Utility module and costs
+    # ~100+ ms on a cold PowerShell 5.1 session. Unsupported constructs fall
+    # back to Import-PowerShellDataFile in the loader below.
+    while ($true) {
+        if ($Ast -is [System.Management.Automation.Language.PipelineAst]) {
+            if ($Ast.PipelineElements.Count -ne 1) {
+                throw "Unsupported theme value '$($Ast.Extent.Text)'."
+            }
+            $Ast = $Ast.PipelineElements[0]
+            continue
+        }
+        if ($Ast -is [System.Management.Automation.Language.CommandExpressionAst]) {
+            $Ast = $Ast.Expression
+            continue
+        }
+        if ($Ast -is [System.Management.Automation.Language.ParenExpressionAst]) {
+            $Ast = $Ast.Pipeline
+            continue
+        }
+        break
+    }
+
+    if ($Ast -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+        return $Ast.Value
+    }
+    if ($Ast -is [System.Management.Automation.Language.ConstantExpressionAst]) {
+        return $Ast.Value
+    }
+    if ($Ast -is [System.Management.Automation.Language.VariableExpressionAst]) {
+        switch ($Ast.VariablePath.UserPath) {
+            'true'  { return $true }
+            'false' { return $false }
+            'null'  { return $null }
+        }
+    }
+
+    throw "Unsupported theme value '$($Ast.Extent.Text)'."
+}
+
+function Read-FancyGitThemeDataFile {
+    param([string]$Path)
+
+    $tokens = $null
+    $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errors)
+    if ($errors -and $errors.Count -gt 0) {
+        throw "Parse error: $($errors[0].Message)"
+    }
+    if ($ast.EndBlock.Statements.Count -ne 1) {
+        throw 'Theme file must contain a single hashtable.'
+    }
+
+    $node = $ast.EndBlock.Statements[0]
+    while ($node -is [System.Management.Automation.Language.PipelineAst]) {
+        if ($node.PipelineElements.Count -ne 1) {
+            throw 'Theme file must contain a single hashtable.'
+        }
+        $node = $node.PipelineElements[0]
+    }
+    if ($node -is [System.Management.Automation.Language.CommandExpressionAst]) {
+        $node = $node.Expression
+    }
+    if ($node -isnot [System.Management.Automation.Language.HashtableAst]) {
+        throw 'Theme file must contain a single hashtable.'
+    }
+
+    $result = @{}
+    foreach ($pair in $node.KeyValuePairs) {
+        $key = ConvertFrom-FancyGitDataValue -Ast $pair.Item1
+        if ($key -isnot [string]) {
+            throw 'Theme keys must be strings.'
+        }
+        $result[$key] = ConvertFrom-FancyGitDataValue -Ast $pair.Item2
+    }
+    return $result
+}
+
+$script:FancyGitThemes['ascii'] = ConvertTo-FancyGitThemeTable -Data $asciiFallback
+
+$themeRoot = [System.IO.Path]::Combine($PSScriptRoot, 'themes')
+if ([System.IO.Directory]::Exists($themeRoot)) {
+    foreach ($file in [System.IO.Directory]::GetFiles($themeRoot, '*.psd1')) {
         try {
-            $name = $_.BaseName
-            $data = Import-PowerShellDataFile -LiteralPath $_.FullName
-            $script:FancyGitThemes[$name] = $data
+            $name = [System.IO.Path]::GetFileNameWithoutExtension($file)
+            try {
+                $data = Read-FancyGitThemeDataFile -Path $file
+            }
+            catch {
+                $data = Import-PowerShellDataFile -LiteralPath $file
+            }
+            $script:FancyGitThemes[$name] = ConvertTo-FancyGitThemeTable -Data $data
         }
         catch {
-            Write-Warning "Failed to load theme '$($_.Name)': $($_.Exception.Message)"
+            $fileName = [System.IO.Path]::GetFileName($file)
+            Write-Warning "Failed to load theme '$fileName': $($_.Exception.Message)"
         }
     }
 }
 
+# ------------------------------------------------------------
+# Saved settings (config.json next to this module) overlay the defaults.
+# ------------------------------------------------------------
+$savedConfig = Read-FancyGitConfig
+foreach ($name in $script:FancyGitSettingNames) {
+    if (-not $savedConfig.ContainsKey($name)) { continue }
+
+    $value = $savedConfig[$name]
+    try {
+        switch ($name) {
+            'Theme' {
+                $value = [string]$value
+                if ($script:FancyGitThemes.ContainsKey($value)) {
+                    $global:FancyGitSettings.Theme = $value
+                } else {
+                    Write-Warning "FancyGit theme '$value' from config is not available; keeping '$($global:FancyGitSettings.Theme)'."
+                }
+            }
+            'PathStyle' {
+                if ([string]$value -notin @('Full', 'Short')) {
+                    throw "PathStyle must be 'Full' or 'Short'."
+                }
+                $global:FancyGitSettings.PathStyle = [string]$value
+            }
+            'StatusCacheMilliseconds' {
+                $value = [int]$value
+                if ($value -lt 0) {
+                    throw 'StatusCacheMilliseconds must be greater than or equal to zero.'
+                }
+                $global:FancyGitSettings.StatusCacheMilliseconds = $value
+            }
+            default {
+                if ($value -is [string]) {
+                    $value = $value -ieq 'true' -or $value -eq '1'
+                }
+                $global:FancyGitSettings.$name = [bool]$value
+            }
+        }
+    }
+    catch {
+        Write-Warning "Ignoring invalid FancyGit setting '$name' in config: $($_.Exception.Message)"
+    }
+}
+
 function Get-FancyGitThemeValue {
-    [CmdletBinding()]
     param(
         [Parameter(Mandatory)]
         [string]$ThemeName,
@@ -67,7 +279,7 @@ function Get-FancyGitThemeValue {
     )
 
     $theme = $script:FancyGitThemes[$ThemeName]
-    if ($theme -and $theme.ContainsKey($Key) -and $theme[$Key]) {
+    if ($theme) {
         return [string]$theme[$Key]
     }
 
@@ -75,7 +287,6 @@ function Get-FancyGitThemeValue {
 }
 
 function Add-FancyGitColor {
-    [CmdletBinding()]
     param(
         [AllowEmptyString()]
         [AllowNull()]
@@ -94,11 +305,49 @@ function Add-FancyGitColor {
     return "$esc[${Sgr}m$Text$esc[0m"
 }
 
+function Find-FancyGitExecutable {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Name
+    )
+
+    # Get-Command scans aliases/functions/modules and is very slow on Windows
+    # PowerShell 5.1 (40-90 ms for a missing command). PATH lookup is enough
+    # for the external tools the prompt cares about.
+    $path = $env:PATH
+    if ([string]::IsNullOrEmpty($path)) {
+        return $null
+    }
+
+    $extensions = @('')
+    if ([System.IO.Path]::DirectorySeparatorChar -eq '\') {
+        # Checking every PATHEXT extension (12 on a default Windows install)
+        # would multiply the file probes on every PATH entry. These cover the
+        # executables/launchers the prompt needs.
+        $extensions = @('.exe', '.cmd', '.bat', '.com')
+    }
+
+    $separator = [System.IO.Path]::PathSeparator
+    foreach ($dir in $path.Split($separator)) {
+        if ([string]::IsNullOrWhiteSpace($dir)) { continue }
+        $dir = $dir.Trim().Trim('"')
+        if (-not $dir) { continue }
+
+        foreach ($ext in $extensions) {
+            $candidate = [System.IO.Path]::Combine($dir, $Name + $ext)
+            if ([System.IO.File]::Exists($candidate)) {
+                return $candidate
+            }
+        }
+    }
+
+    return $null
+}
+
 # ------------------------------------------------------------
 # Git status parser
 # ------------------------------------------------------------
 function ConvertFrom-FancyGitPorcelain {
-    [CmdletBinding()]
     param(
         [Parameter(Mandatory)]
         [AllowEmptyCollection()]
@@ -124,41 +373,50 @@ function ConvertFrom-FancyGitPorcelain {
     }
 
     $status.InRepo = $true
+    $conflictCodes = @('DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU')
 
-    $branchLine = $Lines | Where-Object { $_ -and $_.StartsWith('## ') } | Select-Object -First 1
-    if ($branchLine) {
-        $info = $branchLine.Substring(3)
+    foreach ($line in $Lines) {
+        if (-not $line) { continue }
 
-        if ($info -match '\[ahead (\d+)') { $status.Ahead  = [int]$Matches[1] }
-        if ($info -match 'behind (\d+)')  { $status.Behind = [int]$Matches[1] }
+        if ($line.Length -ge 3 -and $line[0] -eq '#' -and $line[1] -eq '#' -and $line[2] -eq ' ') {
+            $info = $line.Substring(3)
 
-        $branchPart = $info
-        $branchPart = $branchPart -replace '\s*\[.*\]\s*', ''
-        $branchPart = $branchPart -replace '\.\.\..*', ''
-        $status.Branch = $branchPart.Trim()
-    }
+            if ($info -match '\[ahead (\d+)') { $status.Ahead  = [int]$Matches[1] }
+            if ($info -match 'behind (\d+)')  { $status.Behind = [int]$Matches[1] }
 
-    $fileLines = $Lines | Where-Object { $_ -and -not $_.StartsWith('## ') }
-    foreach ($line in $fileLines) {
+            $head = $info -replace '\s*\[.*\]\s*$', ''
+            $head = $head -replace '\.\.\..*$', ''
+            if ($head -match '^HEAD\s*\(') {
+                $status.Detached = $true
+            }
+            elseif ($head -match '\s') {
+                # Unborn-branch messages ("No commits yet on main") end with
+                # the branch name; branch names cannot contain whitespace.
+                $status.Branch = ($head -split '\s+')[-1]
+            }
+            else {
+                $status.Branch = $head.Trim()
+            }
+            continue
+        }
+
         if ($line.Length -lt 2) { continue }
 
-        $code = $line.Substring(0, 2)
+        $index = $line[0]
+        $work  = $line[1]
 
-        switch -Regex ($code) {
-            '^\?\?' {
-                $status.Untracked++
-            }
-            '^(DD|AU|UD|UA|DU|AA|UU)' {
-                $status.Conflicted++
-            }
-            default {
-                $index = $code.Substring(0, 1)
-                $work  = $code.Substring(1, 1)
-
-                if ($index -ne ' ' -and $index -ne '?') { $status.Staged++ }
-                if ($work -ne ' ' -and $work -ne '?')   { $status.Unstaged++ }
-            }
+        if ($index -eq '?' -and $work -eq '?') {
+            $status.Untracked++
+            continue
         }
+
+        if ($conflictCodes -contains $line.Substring(0, 2)) {
+            $status.Conflicted++
+            continue
+        }
+
+        if ($index -ne ' ' -and $index -ne '?') { $status.Staged++ }
+        if ($work -ne ' ' -and $work -ne '?')   { $status.Unstaged++ }
     }
 
     $status.IsClean = (
@@ -216,17 +474,19 @@ function Get-FancyGitStatus {
     if (-not $resolved) { $resolved = $Path }
 
     $now = [datetime]::UtcNow
+    $cache = $script:FancyGitStatusCache
+    $cacheMs = $global:FancyGitSettings.StatusCacheMilliseconds
 
     $cacheEnabled = (
         -not $NoCache -and
-        $global:FancyGitSettings.StatusCacheMilliseconds -gt 0 -and
-        $script:FancyGitStatusCache.Path -eq $resolved -and
-        $null -ne $script:FancyGitStatusCache.Status -and
-        ($now - $script:FancyGitStatusCache.Time).TotalMilliseconds -lt $global:FancyGitSettings.StatusCacheMilliseconds
+        $cacheMs -gt 0 -and
+        $cache.Path -eq $resolved -and
+        $null -ne $cache.Status -and
+        ($now - $cache.Time).TotalMilliseconds -lt $cacheMs
     )
 
     if ($cacheEnabled) {
-        return $script:FancyGitStatusCache.Status
+        return $cache.Status
     }
 
     $defaultStatus = [pscustomobject]@{
@@ -243,52 +503,49 @@ function Get-FancyGitStatus {
         IsClean    = $true
     }
 
-    $git = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $git = $script:FancyGitGitPath
+    if (-not $git -or -not [System.IO.File]::Exists($git)) {
+        $git = Find-FancyGitExecutable -Name 'git'
+        $script:FancyGitGitPath = $git
+    }
     if (-not $git) {
         Write-Verbose 'git was not found in PATH.'
-        $script:FancyGitStatusCache.Path   = $resolved
-        $script:FancyGitStatusCache.Time   = $now
-        $script:FancyGitStatusCache.Status = $defaultStatus
+        $cache.Path   = $resolved
+        $cache.Time   = $now
+        $cache.Status = $defaultStatus
         return $defaultStatus
     }
 
-    $inside = & $git.Source -C $resolved rev-parse --is-inside-work-tree 2>$null
-    if ($LASTEXITCODE -ne 0 -or $inside -ne 'true') {
-        $script:FancyGitStatusCache.Path   = $resolved
-        $script:FancyGitStatusCache.Time   = $now
-        $script:FancyGitStatusCache.Status = $defaultStatus
-        return $defaultStatus
-    }
-
-    $output = & $git.Source -C $resolved status --porcelain=v1 --branch --untracked-files=normal 2>$null
-    $statusExitCode = $LASTEXITCODE
+    # `git status --branch` already reports the branch, so a single git process
+    # is enough for the common case (and its exit code tells us if we are in a
+    # work tree at all). rev-parse is only needed for a detached HEAD.
+    $output = & $git -C $resolved status --porcelain=v1 --branch --untracked-files=normal 2>$null
+    # Use the global variable: Get-FancyGitPromptString's -LastExitCode
+    # parameter shadows $LASTEXITCODE in its callees via dynamic scoping.
+    $statusExitCode = $global:LASTEXITCODE
 
     if ($statusExitCode -ne 0) {
         Write-Verbose "git status failed for '$resolved' with exit code $statusExitCode."
-        $script:FancyGitStatusCache.Path   = $resolved
-        $script:FancyGitStatusCache.Time   = $now
-        $script:FancyGitStatusCache.Status = $defaultStatus
+        $cache.Path   = $resolved
+        $cache.Time   = $now
+        $cache.Status = $defaultStatus
         return $defaultStatus
     }
 
     $status = ConvertFrom-FancyGitPorcelain -Lines $output
 
-    $symbolicRef = & $git.Source -C $resolved symbolic-ref --quiet --short HEAD 2>$null
-    if ($LASTEXITCODE -eq 0 -and $symbolicRef) {
-        $status.Branch = $symbolicRef.Trim()
-    }
-    else {
-        $shortSha = & $git.Source -C $resolved rev-parse --short HEAD 2>$null
-        if ($LASTEXITCODE -eq 0) {
-            $status.ShortSha = $shortSha.Trim()
-            $status.Branch   = "detached@$($shortSha.Trim())"
-            $status.Detached = $true
+    if ($status.Detached) {
+        $shortSha = & $git -C $resolved rev-parse --short HEAD 2>$null
+        if ($global:LASTEXITCODE -eq 0 -and $shortSha) {
+            $sha = ([string]$shortSha).Trim()
+            $status.ShortSha = $sha
+            $status.Branch   = "detached@$sha"
         }
     }
 
-    $script:FancyGitStatusCache.Path   = $resolved
-    $script:FancyGitStatusCache.Time   = $now
-    $script:FancyGitStatusCache.Status = $status
+    $cache.Path   = $resolved
+    $cache.Time   = $now
+    $cache.Status = $status
 
     return $status
 }
@@ -337,20 +594,24 @@ function Format-FancyGitPrompt {
     }
 
     $esc = [char]27
+    $themeTable = $script:FancyGitThemes[$Theme]
+    if (-not $themeTable) {
+        $themeTable = $script:FancyGitThemes['ascii']
+    }
 
-    $clean = Get-FancyGitThemeValue -ThemeName $Theme -Key 'Clean'
-    $dirty = Get-FancyGitThemeValue -ThemeName $Theme -Key 'Dirty'
-    $staged    = Get-FancyGitThemeValue -ThemeName $Theme -Key 'Staged'
-    $unstaged  = Get-FancyGitThemeValue -ThemeName $Theme -Key 'Unstaged'
-    $untracked = Get-FancyGitThemeValue -ThemeName $Theme -Key 'Untracked'
-    $conflicted = Get-FancyGitThemeValue -ThemeName $Theme -Key 'Conflicted'
-    $ahead     = Get-FancyGitThemeValue -ThemeName $Theme -Key 'Ahead'
-    $behind    = Get-FancyGitThemeValue -ThemeName $Theme -Key 'Behind'
+    $clean = $themeTable['Clean']
+    $dirty = $themeTable['Dirty']
+    $staged    = $themeTable['Staged']
+    $unstaged  = $themeTable['Unstaged']
+    $untracked = $themeTable['Untracked']
+    $conflicted = $themeTable['Conflicted']
+    $ahead     = $themeTable['Ahead']
+    $behind    = $themeTable['Behind']
 
-    $colorBranch = Get-FancyGitThemeValue -ThemeName $Theme -Key 'ColorBranch'
-    $colorClean  = Get-FancyGitThemeValue -ThemeName $Theme -Key 'ColorClean'
-    $colorDirty  = Get-FancyGitThemeValue -ThemeName $Theme -Key 'ColorDirty'
-    $colorStatus = Get-FancyGitThemeValue -ThemeName $Theme -Key 'ColorStatus'
+    $colorBranch = $themeTable['ColorBranch']
+    $colorClean  = $themeTable['ColorClean']
+    $colorDirty  = $themeTable['ColorDirty']
+    $colorStatus = $themeTable['ColorStatus']
 
     # A theme that defines Color* keys is intrinsically colored; the global
     # UseColor switch only drives the legacy palette for themes without them.
@@ -401,12 +662,15 @@ function Resolve-FancyGitShortPath {
         $full = $Path
     }
 
-    $home_ = $HOME
-    try {
-        $home_ = (Resolve-Path -LiteralPath $HOME -ErrorAction Stop).Path
-    }
-    catch {
-        $home_ = $HOME
+    $home_ = $script:FancyGitHome
+    if (-not $home_) {
+        try {
+            $home_ = (Resolve-Path -LiteralPath $HOME -ErrorAction Stop).Path
+        }
+        catch {
+            $home_ = $HOME
+        }
+        $script:FancyGitHome = $home_
     }
 
     if ($full -eq $home_) {
@@ -421,8 +685,7 @@ function Resolve-FancyGitShortPath {
     $parts = $trimmed.Split('\', [System.StringSplitOptions]::RemoveEmptyEntries)
 
     if ($parts.Count -gt 3) {
-        $last = @($parts | Select-Object -Last 2)
-        return '...\' + ($last -join '\')
+        return '...\' + $parts[$parts.Count - 2] + '\' + $parts[$parts.Count - 1]
     }
 
     return $full
@@ -474,13 +737,18 @@ function Get-FancyGitPromptString {
     $theme    = $settings.Theme
     $result = ''
 
-    $colorUserHost = Get-FancyGitThemeValue -ThemeName $theme -Key 'ColorUserHost'
-    $colorAdmin    = Get-FancyGitThemeValue -ThemeName $theme -Key 'ColorAdmin'
-    $colorPath     = Get-FancyGitThemeValue -ThemeName $theme -Key 'ColorPath'
-    $colorError    = Get-FancyGitThemeValue -ThemeName $theme -Key 'ColorError'
-    $colorPrompt   = Get-FancyGitThemeValue -ThemeName $theme -Key 'ColorPrompt'
-    $layout        = Get-FancyGitThemeValue -ThemeName $theme -Key 'Layout'
-    $promptChar    = Get-FancyGitThemeValue -ThemeName $theme -Key 'PromptChar'
+    $themeTable = $script:FancyGitThemes[$theme]
+    if (-not $themeTable) {
+        $themeTable = $script:FancyGitThemes['ascii']
+    }
+
+    $colorUserHost = $themeTable['ColorUserHost']
+    $colorAdmin    = $themeTable['ColorAdmin']
+    $colorPath     = $themeTable['ColorPath']
+    $colorError    = $themeTable['ColorError']
+    $colorPrompt   = $themeTable['ColorPrompt']
+    $layout        = $themeTable['Layout']
+    $promptChar    = $themeTable['PromptChar']
     if (-not $promptChar) { $promptChar = '>' }
 
     if ($settings.ShowUserHost) {
@@ -488,16 +756,20 @@ function Get-FancyGitPromptString {
     }
 
     if ($settings.ShowAdmin) {
-        try {
-            $identity  = [Security.Principal.WindowsIdentity]::GetCurrent()
-            $principal = New-Object Security.Principal.WindowsPrincipal($identity)
-
-            if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-                $result += (Add-FancyGitColor -Text '[admin]' -Sgr $colorAdmin) + ' '
+        if ($null -eq $script:FancyGitIsAdmin) {
+            try {
+                $identity  = [Security.Principal.WindowsIdentity]::GetCurrent()
+                $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+                $script:FancyGitIsAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+            }
+            catch {
+                # Non-Windows hosts may not expose WindowsPrincipal. Admin badge is skipped.
+                $script:FancyGitIsAdmin = $false
             }
         }
-        catch {
-            # Non-Windows hosts may not expose WindowsPrincipal. Admin badge is skipped.
+
+        if ($script:FancyGitIsAdmin) {
+            $result += (Add-FancyGitColor -Text '[admin]' -Sgr $colorAdmin) + ' '
         }
     }
 
@@ -550,14 +822,15 @@ function Get-FancyGitPromptString {
 # Configuration
 # ------------------------------------------------------------
 function Set-FancyGitTheme {
-    [CmdletBinding(DefaultParameterSetName = 'Set')]
+    [CmdletBinding(SupportsShouldProcess = $true, DefaultParameterSetName = 'Set')]
     <#
     .SYNOPSIS
     Selects the active prompt theme.
 
     .DESCRIPTION
-    Sets $global:FancyGitSettings.Theme. Themes are .psd1 files in the module's
-    themes folder; run fancygit themes to list the available names.
+    Sets $global:FancyGitSettings.Theme and saves it to config.json next to this
+    module, so the theme is restored in new sessions. Themes are .psd1 files in
+    the module's themes folder; run fancygit themes to list the available names.
 
     .PARAMETER Name
     Theme name, such as classic, ascii, minimal or darcula.
@@ -583,20 +856,24 @@ function Set-FancyGitTheme {
         throw "Theme '$Name' is not available. Valid themes: $valid"
     }
 
-    $global:FancyGitSettings.Theme = $Name
-    Write-Verbose "FancyGit theme set to '$Name'."
+    if ($PSCmdlet.ShouldProcess($script:FancyGitConfigPath, "Set FancyGit theme to '$Name'")) {
+        $global:FancyGitSettings.Theme = $Name
+        Save-FancyGitConfig
+        Write-Verbose "FancyGit theme set to '$Name'."
+    }
 }
 
 function Set-FancyGitOption {
-    [CmdletBinding(DefaultParameterSetName = 'Set')]
+    [CmdletBinding(SupportsShouldProcess = $true, DefaultParameterSetName = 'Set')]
     <#
     .SYNOPSIS
     Changes a FancyGit option.
 
     .DESCRIPTION
-    Sets one option on $global:FancyGitSettings: Theme, ShowUserHost, ShowAdmin,
-    ShowExitCode, PathStyle ('Full' or 'Short'), UseColor, ShowGitStatus or
-    StatusCacheMilliseconds.
+    Sets one option on $global:FancyGitSettings and saves it to config.json next
+    to this module, so the change is restored in new sessions: Theme,
+    ShowUserHost, ShowAdmin, ShowExitCode, PathStyle ('Full' or 'Short'),
+    UseColor, ShowGitStatus or StatusCacheMilliseconds.
 
     .PARAMETER Name
     Option name.
@@ -633,26 +910,26 @@ function Set-FancyGitOption {
         return
     }
 
-    if ($Name -eq 'PathStyle') {
-        if ($Value -notin @('Full', 'Short')) {
-            throw "PathStyle must be 'Full' or 'Short'."
-        }
-
-        $global:FancyGitSettings.PathStyle = $Value
-        return
+    if ($Name -eq 'PathStyle' -and $Value -notin @('Full', 'Short')) {
+        throw "PathStyle must be 'Full' or 'Short'."
     }
 
     if ($Name -eq 'StatusCacheMilliseconds') {
-        $milliseconds = [int]$Value
-        if ($milliseconds -lt 0) {
+        $Value = [int]$Value
+        if ($Value -lt 0) {
             throw 'StatusCacheMilliseconds must be greater than or equal to zero.'
         }
-
-        $global:FancyGitSettings.StatusCacheMilliseconds = $milliseconds
-        return
     }
 
-    $global:FancyGitSettings.$Name = $Value
+    if ($Name -in @('ShowUserHost', 'ShowAdmin', 'ShowExitCode', 'UseColor', 'ShowGitStatus') -and
+        $Value -is [string]) {
+        $Value = $Value -ieq 'true' -or $Value -eq '1'
+    }
+
+    if ($PSCmdlet.ShouldProcess($script:FancyGitConfigPath, "Set FancyGit option '$Name' to '$Value'")) {
+        $global:FancyGitSettings.$Name = $Value
+        Save-FancyGitConfig
+    }
 }
 
 # ------------------------------------------------------------
@@ -694,26 +971,25 @@ function Enable-FancyGitPrompt {
     if ($env:POSH_SHELL_VERSION) {
         $promptManagers += 'Oh My Posh'
     }
-
-    if (Get-Command oh-my-posh -ErrorAction SilentlyContinue) {
+    elseif (Find-FancyGitExecutable -Name 'oh-my-posh') {
         $promptManagers += 'Oh My Posh'
     }
 
-    if (Get-Command starship -ErrorAction SilentlyContinue) {
+    if (Find-FancyGitExecutable -Name 'starship') {
         $promptManagers += 'Starship'
     }
-
-    $promptManagers = $promptManagers | Select-Object -Unique
 
     if ($promptManagers.Count -gt 0 -and -not $Force) {
         Write-Warning "Another prompt manager is active: $($promptManagers -join ', '). Use -Force to replace the current Prompt function anyway."
         return $false
     }
 
-    $current = Get-Command Prompt -CommandType Function -ErrorAction SilentlyContinue
+    # Direct function lookup avoids Get-Command, which is slow during module
+    # import (and cannot see the global Prompt mid-reimport anyway).
+    $current = $function:Prompt
 
     if ($current) {
-        $script:FancyGitPreviousPrompt = $current.ScriptBlock
+        $script:FancyGitPreviousPrompt = $current
     }
     else {
         $script:FancyGitPreviousPrompt = {
@@ -992,7 +1268,7 @@ $script:FancyGitAliasMap = [ordered]@{
 }
 
 function Enable-FancyGitAliases {
-    [CmdletBinding(DefaultParameterSetName = 'Enable')]
+    [CmdletBinding(SupportsShouldProcess = $true, DefaultParameterSetName = 'Enable')]
     <#
     .SYNOPSIS
     Installs the fancy-git aliases as global functions.
@@ -1002,13 +1278,18 @@ function Enable-FancyGitAliases {
     global function per alias of the set ported from fancy-git (gs, ga, gaa,
     gcm, gpl, gps, gg, and more). Built-in ReadOnly aliases (gcm, gps, gl, gu)
     cannot be replaced from module scope and are skipped with a warning.
+    Saves AliasesEnabled to config.json next to this module, so the aliases are
+    reinstalled automatically on every import until Disable-FancyGitAliases runs.
 
     .PARAMETER Help
     Displays this command's summary and parameter descriptions.
     #>
     param(
         [Parameter(Mandatory, ParameterSetName = 'Help')]
-        [switch]$Help
+        [switch]$Help,
+
+        [Parameter(DontShow = $true)]
+        [switch]$NoSave
     )
 
     if ($Help) {
@@ -1016,9 +1297,14 @@ function Enable-FancyGitAliases {
         return
     }
 
-    # Re-enabling without disabling first restores a clean slate.
+    if (-not $PSCmdlet.ShouldProcess('FancyGit aliases (gs, ga, gcm, gpl, ...)', 'Enable')) {
+        return
+    }
+
+    # Re-enabling without disabling first restores a clean slate. The cleanup
+    # must not touch the saved preference; it is updated below.
     if ($script:FancyGitEnabledAliases.Count -gt 0) {
-        Disable-FancyGitAliases
+        Disable-FancyGitAliases -NoSave
     }
 
     $backup = @{}
@@ -1068,11 +1354,16 @@ function Enable-FancyGitAliases {
     $script:FancyGitAliasBackup    = $backup
     $script:FancyGitEnabledAliases = $installed
 
+    $global:FancyGitSettings.AliasesEnabled = $true
+    if (-not $NoSave) {
+        Save-FancyGitConfig
+    }
+
     return $true
 }
 
 function Disable-FancyGitAliases {
-    [CmdletBinding(DefaultParameterSetName = 'Disable')]
+    [CmdletBinding(SupportsShouldProcess = $true, DefaultParameterSetName = 'Disable')]
     <#
     .SYNOPSIS
     Removes the FancyGit aliases and restores the backed-up originals.
@@ -1080,17 +1371,26 @@ function Disable-FancyGitAliases {
     .DESCRIPTION
     Deletes the global functions created by Enable-FancyGitAliases and restores
     the aliases and functions that were backed up when they were enabled.
+    Clears AliasesEnabled in config.json next to this module, so the aliases are
+    no longer reinstalled on import.
 
     .PARAMETER Help
     Displays this command's summary and parameter descriptions.
     #>
     param(
         [Parameter(Mandatory, ParameterSetName = 'Help')]
-        [switch]$Help
+        [switch]$Help,
+
+        [Parameter(DontShow = $true)]
+        [switch]$NoSave
     )
 
     if ($Help) {
         Get-Help -Name Disable-FancyGitAliases -Full
+        return
+    }
+
+    if (-not $PSCmdlet.ShouldProcess('FancyGit aliases', 'Disable')) {
         return
     }
 
@@ -1116,6 +1416,11 @@ function Disable-FancyGitAliases {
 
     $script:FancyGitAliasBackup    = @{}
     $script:FancyGitEnabledAliases = @()
+
+    $global:FancyGitSettings.AliasesEnabled = $false
+    if (-not $NoSave) {
+        Save-FancyGitConfig
+    }
 }
 
 # ------------------------------------------------------------
@@ -1362,8 +1667,14 @@ Register-ArgumentCompleter -CommandName fancygit -ParameterName Theme -ScriptBlo
 # The root installer only adds an Import-Module line to the profile, so the
 # prompt is enabled here on import. Enable-FancyGitPrompt runs without -Force:
 # when Oh My Posh or Starship is active it warns and keeps the current prompt.
+# Aliases enabled in a previous session (AliasesEnabled in config.json) are
+# reinstalled as well.
 # ------------------------------------------------------------
 $null = Enable-FancyGitPrompt
+
+if ($global:FancyGitSettings.AliasesEnabled) {
+    $null = Enable-FancyGitAliases -NoSave
+}
 
 Export-ModuleMember -Function Get-FancyGitStatus
 Export-ModuleMember -Function Get-FancyGitPromptString
